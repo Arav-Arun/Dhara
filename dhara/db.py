@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS offence_classification (
     provision_id TEXT, sub TEXT, offence TEXT, punishment TEXT,
     cognizable TEXT, bailable TEXT, triable_by TEXT
 );
-CREATE TABLE IF NOT EXISTS briefs (judgment_id TEXT PRIMARY KEY, body TEXT);  -- generated once, see brief.py
+CREATE TABLE IF NOT EXISTS briefs (judgment_id TEXT PRIMARY KEY, body TEXT);  -- generated once, see library.brief
 CREATE INDEX IF NOT EXISTS ix_prov_act ON provisions(act, sort_key);
 CREATE INDEX IF NOT EXISTS ix_parts_prov ON provision_parts(provision_id, ord);
 CREATE INDEX IF NOT EXISTS ix_cls_prov ON offence_classification(provision_id);

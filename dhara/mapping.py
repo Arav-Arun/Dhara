@@ -7,7 +7,7 @@ import difflib
 import json
 import re
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from dhara import db
@@ -118,7 +118,7 @@ CREATE TABLE mapping_rows (
 CREATE TABLE section_map (
     new_id TEXT, old_id TEXT, relation TEXT, changed INTEGER, note TEXT,
     n_rows INTEGER, in_reverse INTEGER,
-    similarity REAL, tags TEXT         -- from changes.summarise (equivalent pairs only)
+    similarity REAL, tags TEXT         -- from summarise() (equivalent pairs only)
 );
 CREATE INDEX ix_map_new ON section_map(new_id);
 CREATE INDEX ix_map_old ON section_map(old_id);
@@ -293,7 +293,8 @@ def compare_prior() -> list[dict[str, object]]:
                     (f"{new_act}:%",),
                 )
             }
-            ours_multi = {p for p in ours if p[0] in {n for n, o in ours if sum(1 for x in ours if x[0] == n) > 1}}
+            per_new = Counter(n for n, _ in ours)
+            ours_multi = {p for p in ours if per_new[p[0]] > 1}
             rows.append(
                 {
                     "dataset": dataset,

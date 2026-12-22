@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { href, label } from "@/lib/api";
+import { href, isOld, label } from "@/lib/api";
 import { Ref, Source, Status, relation, titleCase } from "@/components/ui";
 
 export type Point = { kind?: "law" | "holding" | "practice"; text: string; cites: string[] };
@@ -178,7 +178,6 @@ export default function AnswerView({ turn, answer, onAsk }: { turn: number; answ
     );
 }
 
-const OLD = /^(IPC|CRPC|IEA):/;
 const GROUPS: [NonNullable<Point["kind"]>, string][] = [["law", "The law"], ["holding", "What the courts have held"], ["practice", "In practice"]];
 
 // "Title (2013) [2013] 2 S.C.R. 921, bench of 3" as a lawyer would note it
@@ -189,7 +188,7 @@ function cite(s: Source): string
 }
 
 // "[S7] [J5]" or "[S7, J5]" written into the text by the model
-const MARK = /\s*\[([SJ]\d+(?:\s*,\s*[SJ]\d+)*)\]/g;
+export const MARK = /\s*\[([SJ]\d+(?:\s*,\s*[SJ]\d+)*)\]/g;
 
 // The answer's text with its citation markers turned into chips that open the source. Markers the
 // model wrote inline stay where it put them; cited ids it left out of the text go at the end.
@@ -223,8 +222,6 @@ function Chip({ id, title, onShow }: { id: string; title?: string; onShow: (id: 
     );
 }
 
-type CardProps = { s: Source; anchor: string; open: boolean; onToggle: () => void };
-
 function StatuteCard({ parts, anchor, open, onToggle }: { parts: Source[]; anchor: (id: string) => string; open: boolean; onToggle: () => void })
 {
     const s = parts[0];
@@ -238,12 +235,12 @@ function StatuteCard({ parts, anchor, open, onToggle }: { parts: Source[]; ancho
                     <span className="text-[12px] font-medium text-stamp">{parts.map((x) => x.id).join(" ")}</span>
                     <Ref id={s.ref} />
                 </div>
-                {s.status && <Status status={s.ref.match(/^(IPC|CRPC|IEA):/) ? "repealed" : s.status} />}
+                {s.status && <Status status={isOld(s.ref) ? "repealed" : s.status} />}
             </div>
             <p className="mt-1 font-serif italic">{s.heading}</p>
             {others.length > 0 && (
                 <p className="mt-2 text-sm text-graphite">
-                    {s.ref.match(/^(IPC|CRPC|IEA):/) ? "Now " : "Was "}
+                    {isOld(s.ref) ? "Now " : "Was "}
                     {others.slice(0, 5).map((o, i) => <span key={o.id}>{i > 0 && ", "}<Ref id={o.id} /></span>)}
                     {others.length > 5 && ` and ${others.length - 5} more`}
                     <span className="text-graphite/80">. {relation(others[0].relation)}</span>
@@ -260,7 +257,7 @@ function StatuteCard({ parts, anchor, open, onToggle }: { parts: Source[]; ancho
     );
 }
 
-function JudgmentCard({ s, anchor, open, onToggle }: CardProps)
+function JudgmentCard({ s, anchor, open, onToggle }: { s: Source; anchor: string; open: boolean; onToggle: () => void })
 {
     const year = s.decided_on?.slice(0, 4);
     return (
@@ -338,7 +335,7 @@ function Copy({ answer }: { answer: Answer })
         const sections = [...new Map((answer.context ?? []).filter((s) => s.kind === "statute").map((s) => [s.ref, s])).values()];
         if (sections.length)
         {
-            blocks.push(`Sections\n${sections.map((s) => `- ${label(s.ref)}, ${s.heading}${(s.counterparts ?? []).length ? ` (${OLD.test(s.ref) ? "now" : "formerly"} ${s.counterparts!.slice(0, 5).map((c) => label(c.id)).join(", ")})` : ""}${s.official ? `: ${s.official}` : ""}`).join("\n")}`);
+            blocks.push(`Sections\n${sections.map((s) => `- ${label(s.ref)}, ${s.heading}${(s.counterparts ?? []).length ? ` (${isOld(s.ref) ? "now" : "formerly"} ${s.counterparts!.slice(0, 5).map((c) => label(c.id)).join(", ")})` : ""}${s.official ? `: ${s.official}` : ""}`).join("\n")}`);
         }
         if ((answer.caveats ?? []).length)
         {

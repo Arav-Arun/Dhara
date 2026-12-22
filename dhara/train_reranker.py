@@ -34,7 +34,7 @@ STUDENT = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 OUT_DIR = settings.processed_dir / "models" / "dhara-reranker"  # the one the API serves, copied from MODELS
 MODELS = {k: settings.processed_dir / "models" / f"dhara-reranker-{k}" for k in ("base", "large", "mini")}
 NEGATIVES = 7  # per question: 3 from the retriever's top 10, 2 citing a neighbouring section, the rest further down
-NEAR = 3  # sections either side in the code's own order
+NEAR = 300_000  # three section numbers either side: sort_key is the number x 100,000 (statutes.sort_key)
 
 
 def make_queries(n_precedent: int = 2400, n_statute: int = 900) -> int:
@@ -78,17 +78,15 @@ def mine(ix: Index, seed: int = 13) -> int:
             near = [u for u in near if u not in cites]
         else:
             pid = next(iter(item["relevant_provisions"]))
-            pos = [u for (u,) in ix.con.execute("SELECT id FROM units WHERE ref_id=?", (pid,))]
+            pos = ix.units_of(pid)
             bad = set(item["relevant_provisions"]) | set(q.counterparts)
             negs = [ix.ids[h.ord] for h in hits if ix.ref[h.ord] not in bad]
-            nb = [p for p in _neighbours(ix, bad) if p not in bad] or [""]
-            near_units = [
-                u for (u,) in ix.con.execute(f"SELECT id FROM units WHERE ref_id IN ({','.join('?' * len(nb))})", nb)
-            ]
+            near_units = [u for p in _neighbours(ix, bad) for u in ix.units_of(p)]
             near = _top(ix, item["query"], near_units, 5)
         hard, rest = negs[:10], negs[10:]
         chosen = rng.sample(hard, min(3, len(hard)))
-        chosen += rng.sample([u for u in near if u not in chosen], min(2, len([u for u in near if u not in chosen])))
+        near = [u for u in near if u not in chosen]
+        chosen += rng.sample(near, min(2, len(near)))
         spare = [u for u in rest if u not in chosen]
         chosen += rng.sample(spare, min(NEGATIVES - len(chosen), len(spare)))
         if not pos or not chosen:
@@ -100,7 +98,7 @@ def mine(ix: Index, seed: int = 13) -> int:
 
 
 def _neighbours(ix: Index, provisions: set[str]) -> list[str]:
-    """Sections within NEAR places of any of `provisions` in the same code, excluding those."""
+    """Sections within NEAR of any of `provisions` in the same code, excluding those."""
     out: list[str] = []
     for pid in provisions:
         row = ix.con.execute("SELECT act, sort_key FROM provisions WHERE id=?", (pid,)).fetchone()
@@ -118,14 +116,7 @@ def _neighbours(ix: Index, provisions: set[str]) -> list[str]:
 
 def _top(ix: Index, query: str, units: list[str], k: int) -> list[str]:
     """The `k` of `units` that best match the question by keywords: the hardest of them."""
-    import numpy as np
-
-    units = [u for u in units if u in ix.pos]
-    if not units:
-        return []
-    mask = np.zeros(len(ix.ids), dtype=bool)
-    mask[[ix.pos[u] for u in units]] = True
-    return [ix.ids[i] for i in ix.run_bm25(query, mask, k)]
+    return [ix.ids[i] for i in ix.run_bm25(query, ix.only(units), k)]
 
 
 def _citing(ix: Index, units: list[str], provisions: set[str]) -> set[str]:
@@ -153,12 +144,7 @@ def _citing_chunks(ix: Index, jid: str, provisions: list[str]) -> list[str]:
 def _best(ix: Index, query: str, units: list[str]) -> str:
     """The positive is the passage that best matches the question, not just any passage citing the section
     (which could be the counsel list at the top of the judgment)."""
-    import numpy as np
-
-    mask = np.zeros(len(ix.ids), dtype=bool)
-    mask[[ix.pos[u] for u in units]] = True
-    top = ix.run_bm25(query, mask, 1)
-    return ix.ids[top[0]] if top else units[0]
+    return (_top(ix, query, units, 1) or units)[0]
 
 
 def _unit_text(ix: Index, unit_id: str) -> str:

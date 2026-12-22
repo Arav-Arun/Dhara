@@ -1,10 +1,10 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { API, failure, label } from "@/lib/api";
-import { EXAMPLES } from "@/components/AskBox";
-import AnswerView, { type Answer, type Point } from "@/components/Answer";
+import { Examples } from "@/components/AskBox";
+import AnswerView, { MARK, type Answer, type Point } from "@/components/Answer";
 
 type Event = { stage: string; ms: number; [k: string]: unknown };
 // parts of the answer that have already passed the citation checks, shown while the rest is written
@@ -12,12 +12,13 @@ type Draft = { short_answer?: string; points: Point[] };
 type Turn = { q: string; events: Event[]; draft: Draft; answer: Answer | null; error: string };
 
 // Reads the server-sent events from POST /v1/research: trace events as each stage finishes, then the answer.
-async function stream(body: unknown, onEvent: (name: string, data: unknown) => void)
+async function stream(body: unknown, signal: AbortSignal, onEvent: (name: string, data: unknown) => void)
 {
     const res = await fetch(`${API}/v1/research`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
+        signal,
     });
     if (!res.ok || !res.body)
     {
@@ -58,20 +59,25 @@ function Research()
     const [busy, setBusy] = useState(false);
     const bottom = useRef<HTMLDivElement>(null);
 
-    const run = useCallback(async (text: string, previous: Turn[]) =>
+    const running = useRef<AbortController | null>(null);
+
+    const run = async (text: string, previous: Turn[]) =>
     {
         if (!text.trim())
         {
             return;
         }
+        running.current?.abort(); // a new question from the URL replaces one still being answered
+        const call = new AbortController();
+        running.current = call;
         const i = previous.length;
-        // earlier answers go along so the agent can turn "and if he was a juvenile?" into a full question
-        const history = previous.filter((t) => t.answer?.short_answer).map((t) => ({ q: t.answer!.question, a: t.answer!.short_answer! }));
-        const patch = (f: (t: Turn) => Turn) => setTurns((all) => all.map((t, j) => (j === i ? f(t) : t)));
+        // the last two answers go along so the agent can turn "and if he was a juvenile?" into a full question
+        const history = previous.filter((t) => t.answer?.short_answer).slice(-2).map((t) => ({ q: t.answer!.question, a: t.answer!.short_answer! }));
+        const patch = (f: (t: Turn) => Turn) => !call.signal.aborted && setTurns((all) => all.map((t, j) => (j === i ? f(t) : t)));
         setTurns([...previous, { q: text.trim(), events: [], draft: { points: [] }, answer: null, error: "" }]);
         setQ("");
         setBusy(true);
-        await stream({ query: text.trim(), as_of: asOf || null, history }, (name, data) =>
+        await stream({ query: text.trim(), as_of: asOf || null, history }, call.signal, (name, data) =>
         {
             if (name === "trace")
             {
@@ -93,10 +99,14 @@ function Research()
         }).catch(() => patch((t) => ({ ...t, error: failure(0) })));
         // a stream that ended without an answer or an error was cut off on the way
         patch((t) => (t.answer || t.error ? t : { ...t, error: failure(0) }));
-        setBusy(false);
-    }, [asOf]);
+        if (!call.signal.aborted)
+        {
+            setBusy(false);
+        }
+    };
 
-    // a query in the URL (from the home page or ⌘K) runs once on arrival
+    // a query in the URL (from the home page or ⌘K) runs once on arrival, not again when the date changes
+    const arrive = useEffectEvent((text: string) => run(text, []));
     useEffect(() =>
     {
         const initial = params.get("q");
@@ -104,9 +114,11 @@ function Research()
         {
             return;
         }
-        const t = setTimeout(() => run(initial, []), 0);
+        const t = setTimeout(() => arrive(initial), 0);
         return () => clearTimeout(t);
-    }, [params, run]);
+    }, [params]);
+
+    useEffect(() => () => running.current?.abort(), []);
 
     useEffect(() =>
     {
@@ -116,7 +128,13 @@ function Research()
         }
     }, [turns.length]);
 
-    const ask = (text: string) => run(text, turns);
+    const ask = (text: string) =>
+    {
+        if (!busy) // Enter in the box, an example or a suggested follow-up, while an answer is being written
+        {
+            run(text, turns);
+        }
+    };
     const last = turns.at(-1);
 
     if (turns.length === 0)
@@ -129,15 +147,7 @@ function Research()
                 </p>
                 <div className="mt-8"><Composer q={q} setQ={setQ} asOf={asOf} setAsOf={setAsOf} busy={busy} onAsk={ask} first /></div>
                 <p className="mt-8 text-center text-sm text-graphite">Try one of these</p>
-                <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                    {EXAMPLES.map((e) => (
-                        <button key={e} onClick={() => ask(e)}
-                            className="group flex items-start gap-2.5 rounded-[4px] border border-rule bg-sheet px-3.5 py-2.5 text-left text-[13px] leading-snug text-graphite hover:border-stamp hover:text-stamp">
-                            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" className="mt-0.5 shrink-0 text-graphite/60 group-hover:text-stamp" aria-hidden="true"><path d="M2 8h11M9 4l4 4-4 4" /></svg>
-                            <span>{e}</span>
-                        </button>
-                    ))}
-                </div>
+                <Examples onAsk={ask} className="mt-3" />
             </div>
         );
     }
@@ -228,7 +238,7 @@ function Composer({ q, setQ, asOf, setAsOf, busy, onAsk, first }: ComposerProps)
 function Pending({ events, draft }: { events: Event[]; draft: Draft })
 {
     const now = events.at(-1);
-    const plain = (text: string) => text.replace(/\s*\[[SJ]\d+\]/g, "");
+    const plain = (text: string) => text.replace(MARK, "");
     const started = !!draft.short_answer || draft.points.length > 0;
     return (
         <div className="rounded-[18px] bg-sheet p-6 ring-1 ring-rule sm:p-8">
@@ -316,7 +326,7 @@ function Step({ event: e }: { event: Event })
             {refs.length > 0 && <p className="mt-0.5 text-graphite">Named {refs.map(label).join(", ")}</p>}
             {counterparts.length > 0 && <p className="mt-0.5 text-graphite">Also searched under {counterparts.map(label).join(", ")}</p>}
             {e.stage === "plan" && <p className="mt-0.5 text-graphite">{searches.length === 0 ? "None needed" : searches.map((s) => `“${s.query}”`).join("; ")}</p>}
-            {e.stage === "verify" && <p className="mt-0.5 text-graphite">{dropped.length === 0 ? "All citations held up" : `${dropped.length} unsupported statement removed`}</p>}
+            {e.stage === "verify" && <p className="mt-0.5 text-graphite">{dropped.length === 0 ? "All citations held up" : `${dropped.length} unsupported ${dropped.length === 1 ? "statement" : "statements"} removed`}</p>}
         </li>
     );
 }

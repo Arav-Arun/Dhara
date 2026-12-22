@@ -21,20 +21,6 @@ from pathlib import Path
 
 from dhara.config import ROOT
 
-# Find statute citations in judgment text.
-#
-# A small grammar, tuned for how Indian courts actually write citations:
-#
-#     u/s 302/34 IPC · Section 302 read with Section 34 of the Indian Penal Code
-#     Sections 120B, 420, 467 and 471 IPC · s.239 CrPC · Section 65-B of the Evidence Act
-#     Section 528 of the BNSS (corresponding to Section 482 of the CrPC)
-#
-# Design choices:
-# - precision over recall: a number only counts when the act is named right after it
-#   (bare "Section 313 of the Code" is skipped because "the Code" is ambiguous)
-# - before 1 April 1974, "Cr.P.C." means the 1898 Code, which has different numbering,
-#   so those citations are kept but not resolved to CrPC 1973
-# - citations to other Acts are kept with their name, unresolved
 ACTS: list[tuple[str, str]] = [  # order matters: BNSS before BNS
     ("BNSS", r"B\.?\s?N\.?\s?S\.?\s?S\.?|Bharatiya\s+Nagarik\s+Suraksha\s+Sanhita(?:,?\s*2023)?"),
     ("BNS", r"B\.?\s?N\.?\s?S\.?|Bharatiya\s+Nyaya\s+Sanhita(?:,?\s*2023)?"),
@@ -99,15 +85,11 @@ def _act(m: re.Match[str]) -> str:
 
 
 def _numbers(list_text: str) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    parts = ONE_NUM.findall(list_text)
     # "Sections 299 to 304": expand short ranges of plain numbers
     rng = re.fullmatch(r"\s*(\d{1,3})\s+to\s+(\d{1,3})\s*", list_text)
     if rng and 0 < int(rng.group(2)) - int(rng.group(1)) <= 20:
         return [(str(i), "") for i in range(int(rng.group(1)), int(rng.group(2)) + 1)]
-    for num, letters, sub in parts:
-        out.append((num + (letters or "").upper(), re.sub(r"\s+", "", sub)))
-    return out
+    return [(num + letters.upper(), re.sub(r"\s+", "", sub)) for num, letters, sub in ONE_NUM.findall(list_text)]
 
 
 def extract(text: str, decided_on: date | None = None, query: bool = False) -> list[Citation]:

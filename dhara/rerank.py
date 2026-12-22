@@ -20,16 +20,9 @@ _scored: dict[tuple[str, str, int], float] = {}
 
 
 def texts(ix: Index, hits: list[Hit]) -> list[str]:
-    rows = (
-        dict(
-            ix.con.execute(
-                f"SELECT id, text FROM units WHERE id IN ({','.join('?' * len(hits))})", [ix.ids[h.ord] for h in hits]
-            ).fetchall()
-        )
-        if hits
-        else {}
-    )
-    return [rows[ix.ids[h.ord]] for h in hits]
+    ids = [ix.ids[h.ord] for h in hits]
+    rows = dict(ix.con.execute(f"SELECT id, text FROM units WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall())
+    return [rows[i] for i in ids]
 
 
 def _reorder(hits: list[Hit], top: int, scores: list[float]) -> list[Hit]:
@@ -57,17 +50,22 @@ def cross_encoder(ix: Index, q: Query, hits: list[Hit], model_name: str, top: in
     with MODEL_LOCK:
         if model_name not in _cross:
             _cross[model_name] = CrossEncoder(model_name, max_length=512, device=_device())
+        model = _cross[model_name]
     # a (question, passage) pair is scored once: ablation rows and repeat questions share most pairs
     if len(_scored) > 500_000:
         _scored.clear()
     keys = [(model_name, q.text, h.ord) for h in hits[:top]]
-    todo = [(k, h) for k, h in zip(keys, hits, strict=False) if k not in _scored]
+    # read into a local dict: another thread may clear the shared one before this call is done
+    scores = {k: _scored[k] for k in keys if k in _scored}
+    todo = [(k, h) for k, h in zip(keys, hits, strict=False) if k not in scores]
     if todo:
         cand = texts(ix, [h for _, h in todo])
         with MODEL_LOCK:
-            out = _cross[model_name].predict([(q.text, t) for t in cand], batch_size=16, show_progress_bar=False)
-        _scored.update(zip([k for k, _ in todo], np.asarray(out, dtype=float).tolist(), strict=True))
-    return _reorder(hits, len(keys), [_scored[k] for k in keys])
+            out = model.predict([(q.text, t) for t in cand], batch_size=16, show_progress_bar=False)
+        new = dict(zip([k for k, _ in todo], np.asarray(out, dtype=float).tolist(), strict=True))
+        scores |= new
+        _scored.update(new)
+    return _reorder(hits, len(keys), [scores[k] for k in keys])
 
 
 def blended(ix: Index, q: Query, hits: list[Hit], model_name: str, top: int = 50, k: int = 60) -> list[Hit]:

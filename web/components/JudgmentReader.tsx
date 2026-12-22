@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { API, failure, href, label } from "@/lib/api";
+import { API, failure, href, isOld, label } from "@/lib/api";
 
 type Mention = { raw: string; id: string; other: string[] };
 export type Passage = { n: string; id: string; role: string; text: string; refs: Mention[] };
@@ -10,7 +10,6 @@ type Point = { text: string; cites: string[] };
 type Brief = { facts: Point | null; issue: Point | null; held: Point[]; cite_for: Point[] };
 type Reply = { found: boolean; answer: string; points: Point[]; read: string[] };
 
-const OLD = /^(IPC|CRPC|IEA):/;
 // "P12", "[P12]", "(P11, P12)" written into the model's text
 const MARK = /\s*[[(]?(?<![A-Za-z])(P\d+(?:\s*,\s*P\d+)*)[\])]?(?=[\s.,;:]|$)/g;
 
@@ -230,7 +229,7 @@ function Annotated({ text, refs }: { text: string; refs: Mention[] })
     for (const m of text.matchAll(pattern))
     {
         const group = byRaw.get(m[0])!;
-        const old = OLD.test(group[0].id);
+        const old = isOld(group[0].id);
         const others = [...new Set(group.flatMap((r) => r.other))];
         out.push(text.slice(at, m.index));
         out.push(

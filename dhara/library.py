@@ -17,9 +17,11 @@ import re
 import sqlite3
 from typing import Any
 
+import numpy as np
+
 from dhara import llm
 from dhara.citations import extract
-from dhara.retrieve import Index, Query, rrf, strip_refs
+from dhara.retrieve import Hit, Index, Query, rrf, strip_refs
 
 BRIEF_WORDS = 3500
 TOPIC_UNITS = 600  # passages pulled for a topic search, grouped into judgments
@@ -93,32 +95,43 @@ def _by_section(
     con: sqlite3.Connection, refs: list[str], lo: str, hi: str, sort: str, offset: int, n: int
 ) -> list[dict[str, Any]]:
     others = [r[0] for p in refs for r in con.execute(_COUNTERPARTS, (p, p, p)) if r[0]]
-    pids = list(dict.fromkeys(refs + others))
-    order = ORDER.get(sort, "n DESC, j.decided_on DESC")
+    rows = citing(con, list(dict.fromkeys(refs + others)), n, lo, hi, sort, offset)
+    return [{**r, "snippet": ""} for r in rows]
+
+
+def citing(
+    con: sqlite3.Connection,
+    pids: list[str],
+    n: int,
+    lo: str = "0000-00-00",
+    hi: str = "9999-12-31",
+    sort: str = "relevance",
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """Judgments citing any of these provisions: the ones that cite them most first, newer first on ties."""
+    order = ORDER.get(sort, "mentions DESC, j.decided_on DESC")
     rows = con.execute(
-        f"""SELECT j.id, j.title, j.decided_on, j.citation, count(*) AS n, group_concat(DISTINCT c.provision_id)
+        f"""SELECT j.id, j.title, j.decided_on, j.citation, count(*) AS mentions,
+                   group_concat(DISTINCT c.provision_id) AS via
             FROM citations c JOIN judgments j ON j.id = c.judgment_id
             WHERE c.provision_id IN ({",".join("?" * len(pids))}) AND j.decided_on BETWEEN ? AND ?
             GROUP BY j.id ORDER BY {order} LIMIT ? OFFSET ?""",
         (*pids, lo, hi, n, offset),
     )
-    return [
-        {
-            "id": r[0],
-            "title": r[1],
-            "decided_on": r[2],
-            "citation": r[3],
-            "mentions": r[4],
-            "via": r[5].split(","),
-            "snippet": "",
-        }
-        for r in rows
-    ]
+    return [{**dict(r), "via": r["via"].split(",")} for r in rows]
 
 
 _COUNTERPARTS = (
     "SELECT CASE WHEN new_id = ? THEN old_id ELSE new_id END FROM section_map WHERE new_id = ? OR old_id = ?"
 )
+
+
+def _fused(ix: Index, q: str, mask: np.ndarray, k: int) -> list[Hit]:
+    """Keyword, dense and sparse search over the units in `mask`, fused by rank."""
+    lists = {"bm25": ix.run_bm25(strip_refs(q) or q, mask, k)}
+    if "dense" in ix.available:
+        lists["dense"], lists["sparse"] = ix.run_vectors(q, mask, k)
+    return rrf(lists, k)
 
 
 def _by_topic(ix: Index, con: sqlite3.Connection, q: str, lo: str, hi: str, sort: str) -> list[dict[str, Any]]:
@@ -134,14 +147,11 @@ def _by_topic(ix: Index, con: sqlite3.Connection, q: str, lo: str, hi: str, sort
         )
     ]
     mask = ix.mask(Query(q, kind="judgment")) & (ix.decided >= lo) & (ix.decided <= hi)
-    lists = {"bm25": ix.run_bm25(q, mask, TOPIC_UNITS)}
-    if "dense" in ix.available:
-        lists["dense"], lists["sparse"] = ix.run_vectors(q, mask, TOPIC_UNITS)
     best: dict[str, int] = {}
-    for h in rrf(lists, TOPIC_UNITS):
-        if mask[h.ord]:
-            best.setdefault(ix.ref[h.ord], h.ord)
-    found = [j for j in best if j not in {r["id"] for r in named}]
+    for h in _fused(ix, q, mask, TOPIC_UNITS):
+        best.setdefault(ix.ref[h.ord], h.ord)
+    already = {r["id"] for r in named}
+    found = [j for j in best if j not in already]
     units = [ix.ids[best[j]] for j in found]
     text = dict(_where_in(con, "SELECT id, text FROM units", units))
     meta = {r[0]: r for r in _where_in(con, "SELECT id, title, decided_on, citation FROM judgments", found)}
@@ -164,7 +174,7 @@ def _by_topic(ix: Index, con: sqlite3.Connection, q: str, lo: str, hi: str, sort
 
 
 def _where_in(con: sqlite3.Connection, select: str, ids: list[str]) -> list[Any]:
-    return con.execute(f"{select} WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall() if ids else []
+    return con.execute(f"{select} WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
 
 
 def _snippet(text: str, q: str, size: int = 45) -> str:
@@ -233,15 +243,7 @@ def ask(ix: Index, con: sqlite3.Connection, jid: str, question: str) -> dict[str
     """Retrieve the judgment's passages that bear on the question, then answer from them alone."""
     ps = passages(con, jid)
     by_id = {p["id"]: p for p in ps}
-    mask = ix.kind == "none"
-    for u in by_id:
-        if u in ix.pos:
-            mask[ix.pos[u]] = True
-    lists = {"bm25": ix.run_bm25(strip_refs(question) or question, mask, ASK_PASSAGES)}
-    if "dense" in ix.available:
-        lists["dense"], lists["sparse"] = ix.run_vectors(question, mask, ASK_PASSAGES)
-    # a short judgment has fewer passages than we ask for; the extra ranks are outside the mask
-    hits = [by_id[u] for h in rrf(lists, ASK_PASSAGES) if (u := ix.ids[h.ord]) in by_id]
+    hits = [by_id[ix.ids[h.ord]] for h in _fused(ix, question, ix.only(by_id), ASK_PASSAGES)]
     hits.sort(key=lambda p: int(p["n"][1:]))  # reading order makes the context easier to follow
     out = llm.json_call(ASK_SYS, f"Question: {question}\n\n{_listing(hits)}", ASK_SCHEMA, "ask", max_tokens=1500)
     shown = {p["n"] for p in hits}
@@ -263,27 +265,10 @@ def related(ix: Index, con: sqlite3.Connection, jid: str, n: int = 5) -> list[di
     text = " ".join(head.split()[:120])
     if not text:
         return []
-    q = Query(text, kind="judgment")
-    mask = ix.mask(q)
-    for u in ix.units_of(jid):
-        mask[ix.pos[u]] = False
-    lists = {"bm25": ix.run_bm25(strip_refs(text) or text, mask, 80)}
-    if "dense" in ix.available:
-        lists["dense"], lists["sparse"] = ix.run_vectors(text, mask, 80)
-    seen: list[str] = []
-    for h in rrf(lists, 80):
-        ref = ix.ref[h.ord]
-        if mask[h.ord] and ref not in seen:
-            seen.append(ref)
-        if len(seen) == n:
-            break
-    rows = {
-        r[0]: r
-        for r in con.execute(
-            f"SELECT id, title, decided_on, citation FROM judgments WHERE id IN ({','.join('?' * len(seen))})", seen
-        )
-    }
-    return [{"id": i, "title": rows[i][1], "decided_on": rows[i][2], "citation": rows[i][3]} for i in seen if i in rows]
+    mask = ix.mask(Query(text, kind="judgment")) & ~ix.only(ix.units_of(jid))
+    seen = list(dict.fromkeys(ix.ref[h.ord] for h in _fused(ix, text, mask, 80)))[:n]
+    rows = {r["id"]: dict(r) for r in _where_in(con, "SELECT id, title, decided_on, citation FROM judgments", seen)}
+    return [rows[i] for i in seen if i in rows]
 
 
 def _supported(point: dict[str, Any] | None, shown: set[str]) -> bool:

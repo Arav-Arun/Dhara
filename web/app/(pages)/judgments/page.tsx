@@ -1,9 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { API, label } from "@/lib/api";
+import { API, failure, label } from "@/lib/api";
 import { Button, Heading, field, titleCase } from "@/components/ui";
 
 type Hit = { id: string; title: string; decided_on: string; citation: string; mentions: number; via: string[]; snippet: string };
@@ -20,12 +20,20 @@ function Judgments()
     const router = useRouter();
     const asked = params.get("q") ?? "";
     const [q, setQ] = useState(asked);
+    const [shown, setShown] = useState(asked);
+    if (shown !== asked) // a search from ⌘K while already on this page
+    {
+        setShown(asked);
+        setQ(asked);
+    }
     const [from, setFrom] = useState("");
     const [to, setTo] = useState("");
     const [recent, setRecent] = useState(false);
     const [sort, setSort] = useState("relevance");
     const [page, setPage] = useState<Page | null>(null);
     const [loading, setLoading] = useState(false);
+    const [failed, setFailed] = useState(false);
+    const latest = useRef<AbortController | null>(null);
 
     // a year counts once all four digits are in, so typing doesn't refetch on every keystroke
     const year = (y: string) => (/^\d{4}$/.test(y) ? y : "");
@@ -34,11 +42,20 @@ function Judgments()
 
     const load = useCallback(async (offset: number) =>
     {
+        latest.current?.abort(); // a slow reply for earlier filters must not replace a newer one
+        const call = new AbortController();
+        latest.current = call;
         setLoading(true);
         const qs = new URLSearchParams({ q: asked, after, before, sort, offset: String(offset) });
-        const r = await fetch(`${API}/v1/judgments?${qs}`).catch(() => null);
-        const next: Page = r?.ok ? await r.json() : { mode: "all", items: [], more: false };
-        setPage((prev) => (offset && prev ? { ...next, items: [...prev.items, ...next.items] } : next));
+        const next: Page | null = await fetch(`${API}/v1/judgments?${qs}`, { signal: call.signal })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null);
+        if (call.signal.aborted)
+        {
+            return;
+        }
+        setFailed(!next);
+        setPage((prev) => (offset && prev ? { ...prev, ...next, items: [...prev.items, ...(next?.items ?? [])] } : next));
         setLoading(false);
     }, [asked, after, before, sort]);
 
@@ -84,7 +101,7 @@ function Judgments()
                 </label>
             </div>
 
-            <p className="mt-8 text-sm text-graphite">{summary(page, asked, loading)}</p>
+            <p className="mt-8 text-sm text-graphite">{failed && !loading ? failure(0) : summary(page, asked, loading)}</p>
             <ol className="mt-3 divide-y divide-rule border-y border-rule">
                 {page?.items.map((h) => (
                     <li key={h.id}>

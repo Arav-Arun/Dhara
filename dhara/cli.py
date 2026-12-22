@@ -1,7 +1,5 @@
 """Command-line entry point: `uv run dhara <command>`."""
 
-import sqlite3
-
 import httpx
 import typer
 
@@ -98,7 +96,7 @@ def verify_statutes() -> None:
 @app.command()
 def build_mapping() -> None:
     """Build the official old <-> new mapping (NCRB correspondence tables) into the database."""
-    from dhara.mapping import build
+    from dhara.mapping import build, compare_prior
 
     for act, stats in build().items():
         lists = {k: v for k, v in stats.items() if isinstance(v, list)}
@@ -107,8 +105,9 @@ def build_mapping() -> None:
             if v:
                 typer.echo(f"      {k}: {', '.join(map(str, v))}")
 
-    from dhara.mapping import compare_prior
-
+    if not (settings.raw_dir / "prior_mappings").exists():
+        typer.echo("\nno public mapping datasets in data/raw/prior_mappings, so nothing to compare with")
+        return
     typer.echo("\ncompared with public mapping datasets (section pairs):")
     for r in compare_prior():
         typer.echo(
@@ -155,9 +154,10 @@ def eval_citations() -> None:
 @app.command()
 def index() -> None:
     """Build retrieval units, the BM25 index and bge-m3 vectors (resumable; hours on a laptop)."""
+    from dhara import db
     from dhara import index as ix
 
-    con = db_connect()
+    con = db.connect()
     typer.echo(f"units {ix.build_units(con)}")
     ix.build_bm25(con)
     typer.echo(f"encoded shards {ix.encode()}")
@@ -232,9 +232,3 @@ def llm_usage() -> None:
     from dhara.llm import usage
 
     typer.echo(str(usage()))
-
-
-def db_connect() -> "sqlite3.Connection":
-    from dhara import db
-
-    return db.connect()

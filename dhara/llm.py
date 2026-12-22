@@ -11,7 +11,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from openai import OpenAI
+from openai import APIStatusError, OpenAI
 
 from dhara.config import settings
 
@@ -19,6 +19,7 @@ from dhara.config import settings
 PRICE_IN, PRICE_OUT = 0.10, 0.50
 # calls a visitor can trigger; benchmark building and evaluation are not counted against the daily cap
 PUBLIC = {"answer", "agent:followup", "agent:rewrite", "brief", "ask"}
+ATTEMPTS = 4
 _client: OpenAI | None = None
 log = logging.getLogger(__name__)
 
@@ -40,14 +41,15 @@ def json_call(
     max_tokens: int = 1500,
     on_text: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Chat completion constrained to a JSON schema; returns the parsed object, or {} after 4 tries.
+    """Chat completion constrained to a JSON schema; returns the parsed object, or {} once the tries run out.
 
-    Empty or cut-off output (the model can spend its budget thinking) is retried with more room.
+    Empty or cut-off output (the model can spend its budget thinking) is retried with more room; a
+    request the API refuses outright (bad key, bad request) is not retried.
     With `on_text` the reply is streamed, and the JSON written so far is passed on after every chunk.
     """
     budget = max_tokens
     api = client()  # a missing key fails here, at once, rather than as four silent retries
-    for attempt in range(4):
+    for attempt in range(ATTEMPTS):
         try:
             request: dict[str, Any] = {
                 "model": settings.dhara_llm_model,
@@ -76,11 +78,23 @@ def json_call(
                 return dict(out)
         except json.JSONDecodeError:
             pass
+        except APIStatusError as e:
+            log.warning("model call for %s failed (attempt %d): %s", purpose, attempt + 1, e)
+            if e.status_code < 500 and e.status_code not in (408, 409, 429):
+                return {}
+            _wait(attempt)
+            continue
         except Exception as e:  # network, rate limit, server: wait and retry; logged so it isn't invisible
             log.warning("model call for %s failed (attempt %d): %s", purpose, attempt + 1, e)
-            time.sleep(2**attempt)
+            _wait(attempt)
+            continue
         budget *= 2
     return {}
+
+
+def _wait(attempt: int) -> None:
+    if attempt + 1 < ATTEMPTS:
+        time.sleep(2**attempt)
 
 
 def _log(purpose: str, tokens_in: int, tokens_out: int) -> None:
@@ -102,7 +116,8 @@ def spent_today() -> float:
     if not path.exists():
         return 0.0
     today = datetime.now().date().isoformat()
-    rows = (json.loads(x) for x in path.read_text().splitlines())
+    with path.open() as f:
+        rows = [json.loads(x) for x in f if today in x]  # the log only grows; parse today's lines alone
     return float(sum(r["usd"] for r in rows if r["ts"].startswith(today) and r["purpose"] in PUBLIC))
 
 

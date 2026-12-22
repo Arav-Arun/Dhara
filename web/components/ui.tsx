@@ -1,13 +1,10 @@
 import Link from "next/link";
-import { href, label } from "@/lib/api";
-
-const OLD = new Set(["IPC", "CRPC", "IEA"]);
+import { href, isOld, label } from "@/lib/api";
 
 // A section reference set like print: new-code numbers in stamp blue, old-code numbers in brown.
 export function Ref({ id, link = true }: { id: string; link?: boolean })
 {
-    const old = OLD.has(id.split(":")[0]);
-    const text = <span className={`figures font-medium ${old ? "text-old" : "text-stamp"}`}>{label(id)}</span>;
+    const text = <span className={`figures font-medium ${isOld(id) ? "text-old" : "text-stamp"}`}>{label(id)}</span>;
     return link ? <Link href={href(id)} className="underline-offset-4 hover:underline">{text}</Link> : text;
 }
 

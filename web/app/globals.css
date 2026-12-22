@@ -15,15 +15,9 @@
     --saffron: #e8792b;
     --periwinkle: #9fa8f0;
     --old: #8a6d3b;
-    --old-wash: #f6f0e4;
     --redtape: #b4322d;
     --green: #2f7a52;
     --amber: #a86d12;
-    --folder-blue: #c5cde0;
-    --folder-teal: #a8d0cf;
-    --folder-indigo: #8f9bd0;
-    --folder-lilac: #d6b8e6;
-    --folder-rose: #e4aaa0;
 }
 
 @theme inline
@@ -35,10 +29,8 @@
     --color-rule: var(--rule);
     --color-stamp: var(--stamp);
     --color-stamp-wash: var(--stamp-wash);
-    --color-saffron: var(--saffron);
     --color-periwinkle: var(--periwinkle);
     --color-old: var(--old);
-    --color-old-wash: var(--old-wash);
     --color-redtape: var(--redtape);
     --color-green: var(--green);
     --color-amber: var(--amber);

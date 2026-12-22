@@ -1,5 +1,4 @@
-// Thin typed client for the Dhara API. Server components call it directly; client
-// components use the same functions in the browser.
+// The Dhara API's address and shapes, and how its ids and errors are written out for the reader.
 
 export const API = process.env.NEXT_PUBLIC_DHARA_API ?? "http://localhost:8787";
 
@@ -62,18 +61,12 @@ export type Provision =
         neighbours: { id: string; number: string; heading: string }[];
     };
 
-export async function post<T>(path: string, body: unknown): Promise<T>
+const OLD = /^(IPC|CRPC|IEA):/;
+
+// Whether a section belongs to the codes replaced on 1 July 2024.
+export function isOld(id: string): boolean
 {
-    const res = await fetch(`${API}${path}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-    });
-    if (!res.ok)
-    {
-        throw new Error(`${res.status} ${await res.text()}`);
-    }
-    return res.json() as Promise<T>;
+    return OLD.test(id);
 }
 
 // "BNS:103" -> "/bns/103"; "CRPC:438" -> "/crpc/438"

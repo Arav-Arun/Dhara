@@ -3,14 +3,12 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { usePathname, useRouter } from "next/navigation";
-import { API, href, label } from "@/lib/api";
+import { API, href, isOld, label } from "@/lib/api";
 import { titleCase } from "@/components/ui";
 
 type Section = { id: string; heading: string; other: string[] };
 type Judgment = { id: string; title: string; year: string; citation: string };
 type Entry = { key: string; group: string; to: string; main: React.ReactNode; side?: React.ReactNode };
-
-const OLD = /^(IPC|CRPC|IEA):/;
 
 // other parts of the page open the palette by dispatching this event
 const FIND = "dhara:find";
@@ -107,21 +105,33 @@ export default function CommandPalette()
     useEffect(() =>
     {
         const text = q.trim();
+        const call = new AbortController(); // a slow reply to an earlier keystroke must not replace a later one
         const t = setTimeout(async () =>
         {
             if (!text)
             {
                 setFound(null);
                 setActive(0);
+                setLoading(false);
                 return;
             }
             setLoading(true);
-            const res = await fetch(`${API}/v1/search?q=${encodeURIComponent(text)}`).catch(() => null);
-            setFound(res?.ok ? await res.json() : { sections: [], judgments: [] });
+            const next = await fetch(`${API}/v1/search?q=${encodeURIComponent(text)}`, { signal: call.signal })
+                .then((r) => (r.ok ? r.json() : null))
+                .catch(() => null);
+            if (call.signal.aborted)
+            {
+                return;
+            }
+            setFound(next ?? { sections: [], judgments: [] });
             setActive(0);
             setLoading(false);
         }, text ? 120 : 0);
-        return () => clearTimeout(t);
+        return () =>
+        {
+            clearTimeout(t);
+            call.abort();
+        };
     }, [q]);
 
     const text = q.trim();
@@ -131,8 +141,8 @@ export default function CommandPalette()
                 key: s.id,
                 group: "Sections",
                 to: href(s.id),
-                main: <><span className={`figures shrink-0 font-medium whitespace-nowrap ${OLD.test(s.id) ? "text-old" : "text-stamp"}`}>{label(s.id)}</span><span className="ml-3 truncate text-ink/80">{s.heading}</span></>,
-                side: s.other.length > 0 && <span className="figures text-[12px] whitespace-nowrap text-graphite">{OLD.test(s.id) ? "now" : "was"} {s.other.map(label).join(", ")}</span>,
+                main: <><span className={`figures shrink-0 font-medium whitespace-nowrap ${isOld(s.id) ? "text-old" : "text-stamp"}`}>{label(s.id)}</span><span className="ml-3 truncate text-ink/80">{s.heading}</span></>,
+                side: s.other.length > 0 && <span className="figures text-[12px] whitespace-nowrap text-graphite">{isOld(s.id) ? "now" : "was"} {s.other.map(label).join(", ")}</span>,
             })),
             ...(found?.judgments ?? []).map((j) => ({
                 key: j.id,

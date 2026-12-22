@@ -7,7 +7,8 @@ GET  /v1/judgments?q=          judgments by section (either numbering), name, ci
 GET  /v1/judgments/{id}        one judgment, each section reference in it annotated with its counterpart
 GET  /v1/judgments/{id}/brief  a cited brief of it (generated once, then stored)
 POST /v1/judgments/{id}/ask    a question answered from that judgment's passages alone
-GET  /v1/meta                  corpus counts and the retrievers available
+GET  /v1/meta                  corpus counts
+GET  /v1/results               the ablation table
 """
 
 import asyncio
@@ -16,7 +17,6 @@ import logging
 import re
 import threading
 import time
-from collections import defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date
@@ -30,7 +30,7 @@ from sse_starlette.sse import EventSourceResponse
 from dhara import db, library, llm
 from dhara.agent import Pipeline, Trace
 from dhara.citations import extract
-from dhara.config import INDIA_CODE_PDF, sc_pdf_url, settings
+from dhara.config import INDIA_CODE_PDF, ROOT, sc_pdf_url, settings
 from dhara.retrieve import Index
 
 
@@ -51,9 +51,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 ACTS = {"bns": "BNS", "bnss": "BNSS", "bsa": "BSA", "ipc": "IPC", "crpc": "CRPC", "iea": "IEA"}
+RESULTS = ROOT / "eval" / "results"
 _state: dict[str, Any] = {}
+_loading = threading.Lock()
 log = logging.getLogger("dhara.api")
-_hits: dict[str, list[float]] = defaultdict(list)
+_hits: dict[str, list[float]] = {}
+_counting = threading.Lock()
 
 
 def con() -> Any:
@@ -61,16 +64,17 @@ def con() -> Any:
 
 
 def pipeline() -> Pipeline:
-    if "pipeline" not in _state:
-        model = settings.processed_dir / "models" / "dhara-reranker"
-        trained = (model / "config.json").exists()  # the folder appears with the first checkpoint
-        cal = settings.processed_dir.parent.parent / "eval" / "results" / "abstention.json"
-        gate = json.loads(cal.read_text()) if cal.exists() and trained else {}
-        path = str(model) if trained else None  # one model reranks judgments and gates scope
-        _state["pipeline"] = Pipeline(
-            Index(), reranker=path, gate=path, abstain_below=gate.get("threshold"), gate_top=gate.get("top", 20)
-        )
-    return _state["pipeline"]  # type: ignore[no-any-return]
+    with _loading:  # requests arriving together must not each load the 1.5 GB index
+        if "pipeline" not in _state:
+            model = settings.processed_dir / "models" / "dhara-reranker"
+            trained = (model / "config.json").exists()  # the folder appears with the first checkpoint
+            cal = RESULTS / "abstention.json"
+            gate = json.loads(cal.read_text()) if cal.exists() and trained else {}
+            path = str(model) if trained else None  # one model reranks judgments and gates scope
+            _state["pipeline"] = Pipeline(
+                Index(), reranker=path, gate=path, abstain_below=gate.get("threshold"), gate_top=gate.get("top", 20)
+            )
+        return _state["pipeline"]  # type: ignore[no-any-return]
 
 
 def within_budget() -> None:
@@ -80,12 +84,16 @@ def within_budget() -> None:
 
 
 def limit(request: Request, per_minute: int = 6) -> None:
-    """Small per-IP limit on the routes that cost money."""
+    """Small per-IP limit on the routes that cost money. A refused request doesn't count towards it."""
     ip = request.client.host if request.client else "?"
     now = time.time()
-    _hits[ip] = [t for t in _hits[ip] if now - t < 60] + [now]
-    if len(_hits[ip]) > per_minute:
-        raise HTTPException(429, "Too many requests; try again in a minute.")
+    with _counting:
+        for other in [k for k, times in _hits.items() if now - times[-1] >= 60]:
+            del _hits[other]  # forget idle visitors, so the table doesn't grow for as long as the server runs
+        recent = [t for t in _hits.get(ip, []) if now - t < 60]
+        if len(recent) >= per_minute:
+            raise HTTPException(429, "Too many requests; try again in a minute.")
+        _hits[ip] = [*recent, now]
 
 
 def _pid(act: str, number: str) -> str:
@@ -108,7 +116,7 @@ def meta() -> dict[str, Any]:
             "passages": c.execute("SELECT count(*) FROM judgment_chunks").fetchone()[0],
             "references": c.execute("SELECT count(*) FROM citations WHERE resolved = 1").fetchone()[0],
         }
-    return {**_state["meta"], "retrievers": list(pipeline().ix.available) if "pipeline" in _state else None}
+    return _state["meta"]  # type: ignore[no-any-return]
 
 
 @app.get("/v1/search")
@@ -129,10 +137,9 @@ def search(q: str, limit_: int = 8) -> dict[str, list[dict[str, Any]]]:
             "ORDER BY act IN ('BNS','BNSS','BSA') DESC, sort_key LIMIT ?",
             (f"%{q}%", limit_),
         ).fetchall()
-    sections = [
-        {"id": pid, "heading": heading, "other": [x["id"] for x in counterparts(pid) if x["id"]][:3]}
-        for pid, heading in dict(found).items()
-    ][:limit_]
+    sections = [{"id": pid, "heading": heading, "other": other_ids(pid)[:3]} for pid, heading in dict(found).items()][
+        :limit_
+    ]
     judgments = []
     if len(q) >= 3 and not refs:
         judgments = [
@@ -168,7 +175,7 @@ def provision(act: str, number: str) -> dict[str, Any]:
     out["classification"] = classification(pid)
     out["official"] = official(pid)
     out["counterparts"] = counterparts(pid)
-    out["precedent"] = precedent([pid] + [x["id"] for x in out["counterparts"] if x["id"]])
+    out["precedent"] = library.citing(c, [pid] + [x["id"] for x in out["counterparts"] if x["id"]], n=12)
     out["neighbours"] = [
         dict(r)
         for r in c.execute(
@@ -207,24 +214,9 @@ def counterparts(pid: str) -> list[dict[str, Any]]:
     ]
 
 
-def precedent(pids: list[str], n: int = 12) -> list[dict[str, Any]]:
-    """Judgments citing the provision or its counterparts: most-cited-for-this first, newer first on ties."""
-    ph = ",".join("?" * len(pids))
-    rows = (
-        con()
-        .execute(
-            f"""SELECT j.id, j.title, j.decided_on, j.citation, count(*) AS n, group_concat(DISTINCT c.provision_id)
-            FROM citations c JOIN judgments j ON j.id = c.judgment_id
-            WHERE c.provision_id IN ({ph})
-            GROUP BY j.id ORDER BY n DESC, j.decided_on DESC LIMIT ?""",
-            (*pids, n),
-        )
-        .fetchall()
-    )
-    return [
-        {"id": r[0], "title": r[1], "decided_on": r[2], "citation": r[3], "mentions": r[4], "via": r[5].split(",")}
-        for r in rows
-    ]
+def other_ids(pid: str) -> list[str]:
+    """The same provision's numbers in the other code."""
+    return [x["id"] for x in counterparts(pid) if x["id"]]
 
 
 class Turn(BaseModel):
@@ -343,16 +335,14 @@ def cited_by(jid: str, n: int) -> list[dict[str, Any]]:
         "GROUP BY provision_id ORDER BY k DESC LIMIT ?",
         (jid, n),
     )
-    return [
-        {"id": pid, "mentions": k, "counterparts": [x["id"] for x in counterparts(pid) if x["id"]]} for pid, k in rows
-    ]
+    return [{"id": pid, "mentions": k, "counterparts": other_ids(pid)} for pid, k in rows]
 
 
 @app.get("/v1/judgments")
 def judgments(
     q: str = "", after: str = "", before: str = "", sort: str = "relevance", offset: int = 0
 ) -> dict[str, Any]:
-    return library.search(pipeline().ix, con(), q[:300], after, before, sort, max(0, min(offset, 2000)))
+    return library.search(pipeline().ix, con(), q[:300], after, before, sort, max(0, offset))
 
 
 @app.get("/v1/judgments/{jid}")
@@ -367,22 +357,31 @@ def judgment(jid: str) -> dict[str, Any]:
     out["original"] = original(jid)
     out["passages"] = library.passages(c, jid)
     now: dict[str, list[str]] = {}
-    for p in out["passages"]:
-        refs = c.execute(
-            "SELECT DISTINCT raw, provision_id FROM citations WHERE chunk_id=? AND resolved=1", (p["id"],)
-        ).fetchall()
-        for _, pid in refs:
-            if pid not in now:
-                now[pid] = [x["id"] for x in counterparts(pid) if x["id"]]
+    refs: dict[str, list[dict[str, Any]]] = {}
+    # one query for the whole judgment: citations are indexed by judgment, not by passage
+    for chunk, raw, pid in c.execute(
+        "SELECT DISTINCT chunk_id, raw, provision_id FROM citations WHERE judgment_id=? AND resolved=1", (jid,)
+    ):
+        if pid not in now:
+            now[pid] = other_ids(pid)
         # the exact words the extractor matched, so the page can mark them where they stand
-        p["refs"] = [{"raw": raw, "id": pid, "other": now[pid]} for raw, pid in refs]
+        refs.setdefault(chunk, []).append({"raw": raw, "id": pid, "other": now[pid]})
+    for p in out["passages"]:
+        p["refs"] = refs.get(p["id"], [])
     out["cites"] = cited_by(jid, 30)
     out["related"] = library.related(pipeline().ix, c, jid)
     return out
 
 
+def known(jid: str) -> None:
+    """Stops a made-up id before it costs a model call (and, for a brief, is stored)."""
+    if not con().execute("SELECT 1 FROM judgments WHERE id=?", (jid,)).fetchone():
+        raise HTTPException(404, f"{jid} not found")
+
+
 @app.get("/v1/judgments/{jid}/brief")
 def judgment_brief(jid: str, request: Request) -> dict[str, Any]:
+    known(jid)
     if not con().execute("SELECT 1 FROM briefs WHERE judgment_id=?", (jid,)).fetchone():
         limit(request)  # only a new brief costs a model call
         within_budget()
@@ -395,6 +394,7 @@ class Question(BaseModel):
 
 @app.post("/v1/judgments/{jid}/ask")
 def judgment_ask(jid: str, body: Question, request: Request) -> dict[str, Any]:
+    known(jid)
     limit(request)
     within_budget()
     return library.ask(pipeline().ix, con(), jid, body.question)
@@ -403,5 +403,5 @@ def judgment_ask(jid: str, body: Question, request: Request) -> dict[str, Any]:
 @app.get("/v1/results")
 def results() -> dict[str, Any]:
     """The ablation table (eval/results/test.json), for the /method page."""
-    path = settings.processed_dir.parent.parent / "eval" / "results" / "test.json"
+    path = RESULTS / "test.json"
     return json.loads(path.read_text()) if path.exists() else {}

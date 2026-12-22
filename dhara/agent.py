@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import date
+from itertools import chain, zip_longest
 from typing import Any
 
 from dhara import generate, llm, rerank, verify
@@ -260,11 +261,15 @@ class Pipeline:
             max_tokens=800,
         ).get("searches", [])[: self.followups]
         trace.add("plan", t, searches=plan)
+        pools = {"statute": statutes, "judgment": judgments}
+        extra: dict[str, list[list[Hit]]] = {"statute": [], "judgment": []}
         for s in plan:
-            pool = statutes if s["kind"] == "statute" else judgments
+            kind = s["kind"]
             # only passages not already in hand can add anything, and six of them are kept, so
             # reranking the best 20 new ones is enough (the first pass, as measured, still reranks 50)
-            extra = self.first_pass(s["query"], s["kind"], as_of, trace, skip={h.ord for h in pool}, top=20)
-            # interleave: keep the original top results first, then the new ones
-            pool[6:6] = extra[:6]
+            skip = {h.ord for h in chain(pools[kind], *extra[kind])}
+            extra[kind].append(self.first_pass(s["query"], kind, as_of, trace, skip=skip, top=20)[:6])
+        for kind, found_by in extra.items():
+            # the original top six first, then the new ones, best of each search in turn
+            pools[kind][6:6] = [h for h in chain(*zip_longest(*found_by)) if h]
         return statutes, judgments

@@ -129,48 +129,41 @@ def _statute_title(ix: Index, pid: str) -> str:
 
 
 SUMMARY = re.compile(r'"short_answer"\s*:\s*"((?:[^"\\]|\\.)*)"')
+POINTS = re.compile(r'"points"\s*:\s*\[')
+BETWEEN = re.compile(r"[\s,]*")
 
 
 class Drafts:
     """Picks the short answer and each finished point out of the JSON as it streams, so they can be
     checked and shown while the rest is still being written. The schema fixes the key order:
-    abstain, short_answer, points, then the rest."""
+    abstain, short_answer, points, then the rest. `at` is how far the points have been read, so each
+    chunk only parses what is new."""
 
     def __init__(self, emit: Callable[[str, Any], None]) -> None:
-        self.emit, self.summary, self.points = emit, False, 0
+        self.emit, self.summary = emit, False
+        self.at = self.read = self.sent = 0
 
     def feed(self, text: str) -> None:
-        if re.search(r'"abstain"\s*:\s*true', text):
-            return
-        if not self.summary and (m := SUMMARY.search(text)):
-            self.summary = True
-            self.emit("short_answer", json.loads(f'"{m.group(1)}"'))
-        start = text.find('"points"')
-        if start >= 0:
-            done = _objects(text, text.find("[", start))
-            for point in done[self.points :]:
+        if len(text) < self.at:  # the call was retried, so the JSON starts again
+            self.at = self.read = 0
+        if not self.at:
+            if re.search(r'"abstain"\s*:\s*true', text):
+                return
+            if not self.summary and (m := SUMMARY.search(text)):
+                self.summary = True
+                self.emit("short_answer", json.loads(f'"{m.group(1)}"'))
+            if not (m := POINTS.search(text)):
+                return
+            self.at = m.end()
+        while text.startswith("{", start := BETWEEN.match(text, self.at).end()):  # type: ignore[union-attr]
+            try:
+                point, self.at = json.JSONDecoder().raw_decode(text, start)
+            except json.JSONDecodeError:  # not finished yet
+                return
+            self.read += 1
+            if self.read > self.sent:
+                self.sent = self.read
                 self.emit("point", point)
-            self.points = max(self.points, len(done))
-
-
-def _objects(text: str, i: int) -> list[dict[str, Any]]:
-    """The complete objects in the JSON array that opens at text[i], however far it has got."""
-    out, depth, start, in_str, escaped = [], 0, 0, False, False
-    for j in range(i + 1, len(text)) if i >= 0 else ():
-        c = text[j]
-        if in_str:
-            in_str, escaped = (c != '"' or escaped), (c == "\\" and not escaped)
-        elif c == '"':
-            in_str = True
-        elif c == "{":
-            depth, start = depth + 1, (j if depth == 0 else start)
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                out.append(json.loads(text[start : j + 1]))
-        elif c == "]" and depth == 0:
-            break
-    return out
 
 
 def answer(

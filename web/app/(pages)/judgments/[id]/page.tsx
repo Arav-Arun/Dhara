@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
-import { label } from "@/lib/api";
+import { isOld, label } from "@/lib/api";
 import { cached } from "@/lib/data";
 import { Ref, Source, titleCase } from "@/components/ui";
 import JudgmentReader, { type Passage } from "@/components/JudgmentReader";
@@ -19,8 +19,6 @@ type Judgment =
         cites: Cite[];
         related: { id: string; title: string; decided_on: string; citation: string }[];
     };
-
-const OLD = /^(IPC|CRPC|IEA):/;
 
 export async function generateMetadata(props: PageProps<"/judgments/[id]">)
 {
@@ -68,7 +66,7 @@ async function JudgmentView({ params }: { params: Promise<{ id: string }> })
                             <li key={c.id} className="flex items-baseline justify-between gap-3 py-2">
                                 <span>
                                     <Ref id={c.id} />
-                                    {c.counterparts.length > 0 && <span className="text-graphite"> {OLD.test(c.id) ? "now" : "was"} {c.counterparts.slice(0, 2).map((o, i) => <span key={o}>{i > 0 && ", "}<Ref id={o} /></span>)}</span>}
+                                    {c.counterparts.length > 0 && <span className="text-graphite"> {isOld(c.id) ? "now" : "was"} {c.counterparts.slice(0, 2).map((o, i) => <span key={o}>{i > 0 && ", "}<Ref id={o} /></span>)}</span>}
                                 </span>
                                 <span className="figures shrink-0 text-[12px] text-graphite">{c.mentions}×</span>
                             </li>
@@ -98,6 +96,6 @@ async function JudgmentView({ params }: { params: Promise<{ id: string }> })
 function citeAs(j: Judgment): string
 {
     const on = j.cites.slice(0, 2).map((c) =>
-        c.counterparts.length && OLD.test(c.id) ? `${label(c.id)}, now ${c.counterparts.slice(0, 2).map(label).join(" and ")}` : label(c.id));
+        c.counterparts.length && isOld(c.id) ? `${label(c.id)}, now ${c.counterparts.slice(0, 2).map(label).join(" and ")}` : label(c.id));
     return `${titleCase(j.title)}, ${j.citation || j.id}${on.length ? ` (on ${on.join("; ")})` : ""}`;
 }

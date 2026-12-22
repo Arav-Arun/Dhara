@@ -36,22 +36,13 @@ class Report:
 
 
 def check(answer: dict[str, Any], context_ids: set[str], con: Any, as_of: date) -> Report:
-    known = {
-        r[0]: (r[1], r[2])
-        for r in con.execute(
-            "SELECT p.id, a.in_force_from, coalesce(a.in_force_to, '9999-12-31') FROM provisions p "
-            "JOIN acts a ON a.code = p.act"
-        )
-    }
-    counterparts = {(n, o) for n, o in con.execute("SELECT new_id, old_id FROM section_map WHERE old_id IS NOT NULL")}
     report = Report()
     if summary := answer.get("short_answer", ""):
-        cites = MARK.findall(summary)
-        report.summary_problem = (_cite_problem(cites, context_ids) if cites else "") or _section_problem(
-            summary, known, counterparts, as_of
+        report.summary_problem = _cite_problem(MARK.findall(summary), context_ids) or _section_problem(
+            summary, con, as_of
         )
     for point in answer.get("points", []):
-        problem = _problem(point, context_ids, known, counterparts, as_of)
+        problem = _problem(point, context_ids, con, as_of)
         if problem:
             report.dropped.append((point, problem))
         else:
@@ -59,17 +50,11 @@ def check(answer: dict[str, Any], context_ids: set[str], con: Any, as_of: date) 
     return report
 
 
-def _problem(
-    point: dict[str, Any],
-    context: set[str],
-    known: dict[str, tuple[str, str]],
-    counterparts: set[tuple[str, str]],
-    as_of: date,
-) -> str:
+def _problem(point: dict[str, Any], context: set[str], con: Any, as_of: date) -> str:
     cites = point.get("cites", [])
     if not cites:
         return "no citation"
-    return _cite_problem(cites, context) or _section_problem(point.get("text", ""), known, counterparts, as_of)
+    return _cite_problem(cites, context) or _section_problem(point.get("text", ""), con, as_of)
 
 
 def _cite_problem(cites: list[str], context: set[str]) -> str:
@@ -77,16 +62,23 @@ def _cite_problem(cites: list[str], context: set[str]) -> str:
     return f"cites spans not in context: {missing}" if missing else ""
 
 
-def _section_problem(
-    text: str, known: dict[str, tuple[str, str]], counterparts: set[tuple[str, str]], as_of: date
-) -> str:
+def _section_problem(text: str, con: Any, as_of: date) -> str:
     d = as_of.isoformat()
-    written = {c.provision_id for c in extract(text, query=True)}
-    for pid in written:
-        if pid not in known:
+    for pid in dict.fromkeys(c.provision_id for c in extract(text, query=True)):
+        row = con.execute(
+            "SELECT a.in_force_from, coalesce(a.in_force_to, '9999-12-31') FROM provisions p "
+            "JOIN acts a ON a.code = p.act WHERE p.id = ?",
+            (pid,),
+        ).fetchone()
+        if row is None:
             return f"{pid} does not exist"
-        lo, hi = known[pid]
-        mapped = any(pid in pair for pair in counterparts)  # "BNS 103 (old IPC 302)" is fine
-        if not (lo <= d <= hi) and not mapped:
+        if row[0] <= d <= row[1]:
+            continue
+        # "BNS 103 (old IPC 302)" is fine; a section dropped from the new code maps to nothing and is not
+        mapped = con.execute(
+            "SELECT 1 FROM section_map WHERE (new_id = ? OR old_id = ?) AND new_id IS NOT NULL AND old_id IS NOT NULL",
+            (pid, pid),
+        ).fetchone()
+        if not mapped:
             return f"{pid} was not in force on {d}"
     return ""

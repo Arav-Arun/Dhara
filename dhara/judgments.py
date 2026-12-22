@@ -60,12 +60,15 @@ async def _get(client: httpx.AsyncClient, sem: asyncio.Semaphore, url: str, dest
             try:
                 r = await client.get(url)
                 if r.status_code == 200:
-                    dest.write_bytes(r.content)
+                    part = dest.with_suffix(".part")  # renamed when whole, so a stopped run leaves no half PDF
+                    part.write_bytes(r.content)
+                    part.replace(dest)
                     return True
                 if r.status_code == 404:
                     return False
             except httpx.HTTPError:
-                await asyncio.sleep(2 * (attempt + 1))
+                pass
+            await asyncio.sleep(2 * (attempt + 1))
     return False
 
 
@@ -310,14 +313,14 @@ def build(workers: int = 6) -> dict[str, int]:
     con.executescript(SCHEMA)
     known = {r[0] for r in con.execute("SELECT id FROM provisions")}
     rows = sc_criminal()
-    n = 0
     with ProcessPoolExecutor(workers) as pool:
         for res in pool.map(_process, rows, chunksize=16):
             if res is None:
                 continue
-            n += 1
-            con.execute("INSERT OR IGNORE INTO judgments VALUES (?,?,?,?,?,?,?,?,?,?)", res.judgment)
-            con.executemany("INSERT OR IGNORE INTO judgment_chunks VALUES (?,?,?,?,?,?,?)", res.chunks)
+            new = con.execute("INSERT OR IGNORE INTO judgments VALUES (?,?,?,?,?,?,?,?,?,?)", res.judgment)
+            if new.rowcount == 0:  # the metadata lists some cases twice; their citations count once
+                continue
+            con.executemany("INSERT INTO judgment_chunks VALUES (?,?,?,?,?,?,?)", res.chunks)
             con.executemany(
                 "INSERT INTO citations VALUES (?,?,?,?,?,?,?,?)",
                 [(*c[:6], int(c[5] in known), c[6]) for c in res.cites],

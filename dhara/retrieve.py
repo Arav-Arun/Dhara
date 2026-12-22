@@ -15,8 +15,10 @@ judgments decided by then), and per-query exclusions used by the benchmark.
 import re
 import sqlite3
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date
+from functools import lru_cache
 
 import numpy as np
 from scipy import sparse
@@ -68,21 +70,34 @@ class Index:
         self.kind = np.array([r[1] for r in rows])
         self.ref = [r[2] for r in rows]
         self.pos = {u: i for i, u in enumerate(self.ids)}
+        self.units: dict[str, list[int]] = {}  # provision or judgment -> its rows, in order
+        for i, ref in enumerate(self.ref):
+            self.units.setdefault(ref, []).append(i)
         cited: dict[str, list[int]] = {}
         for chunk, pid in con.execute("SELECT DISTINCT chunk_id, provision_id FROM citations WHERE resolved = 1"):
             if chunk in self.pos:
                 cited.setdefault(pid, []).append(self.pos[chunk])
         self.cited = {pid: np.array(rows) for pid, rows in cited.items()}
         self.decided = np.array([r[4] or "0000-00-00" for r in rows])
-        acts = dict(con.execute("SELECT code, in_force_from || '|' || coalesce(in_force_to,'9999-12-31') FROM acts"))
-        self.in_force = np.array([acts.get(r[3] or "", "0000-00-00|9999-12-31") for r in rows])
+        acts = {
+            code: (start, end or "9999-12-31")
+            for code, start, end in con.execute("SELECT code, in_force_from, in_force_to FROM acts")
+        }
+        always = ("0000-00-00", "9999-12-31")
+        self.starts = np.array([acts.get(r[3], always)[0] for r in rows])
+        self.ends = np.array([acts.get(r[3], always)[1] for r in rows])
+        con.close()
         self.bm25 = bm25s.BM25.load(str(index_dir() / "bm25"))
         self.dense: np.ndarray | None = None
-        self.sparse: sparse.csr_matrix | None = None
+        self.sparse: sparse.csc_matrix | None = None  # by column: a query reads only its own few terms
         self.model = None
         if load_vectors and (index_dir() / "dense.npy").exists():
             self.dense = np.load(index_dir() / "dense.npy").astype(np.float32)
-            self.sparse = sparse.load_npz(index_dir() / "sparse.npz").tocsr()
+            self.sparse = sparse.load_npz(index_dir() / "sparse.npz").tocsc()
+        # one question is scored against every unit once, then masked for statutes, for judgments and for
+        # the passages citing its sections
+        self.bm25_scores = lru_cache(maxsize=8)(self._bm25_scores)
+        self.vector_scores = lru_cache(maxsize=8)(self._vector_scores)
 
     @property
     def con(self) -> sqlite3.Connection:
@@ -91,18 +106,15 @@ class Index:
     # ---- query side -------------------------------------------------------------------------
     def encoder(self):  # type: ignore[no-untyped-def]
         with MODEL_LOCK:
-            return self._load_encoder()
+            if self.model is None:
+                from FlagEmbedding import BGEM3FlagModel
 
-    def _load_encoder(self):  # type: ignore[no-untyped-def]
-        if self.model is None:
-            from FlagEmbedding import BGEM3FlagModel
+                from dhara.index import _device, embed_model
 
-            from dhara.index import _device, embed_model
-
-            device = _device()
-            # half precision only on a GPU; a CPU server (production) runs it in full precision
-            self.model = BGEM3FlagModel(embed_model(), use_fp16=device != "cpu", devices=device)
-        return self.model
+                device = _device()
+                # half precision only on a GPU; a CPU server (production) runs it in full precision
+                self.model = BGEM3FlagModel(embed_model(), use_fp16=device != "cpu", devices=device)
+            return self.model
 
     def mask(self, q: Query) -> np.ndarray:
         m = self.kind == q.kind
@@ -111,36 +123,41 @@ class Index:
             if q.kind == "judgment":
                 m &= self.decided <= d
             else:
-                lo_hi = np.char.partition(self.in_force, "|")
-                m &= (lo_hi[:, 0] <= d) & (lo_hi[:, 2] >= d)
+                m &= (self.starts <= d) & (self.ends >= d)
         for u in q.exclude:
             if u in self.pos:
                 m[self.pos[u]] = False
         return m
 
-    # ---- the three retrievers ----------------------------------------------------------------
-    def run_bm25(self, text: str, mask: np.ndarray, k: int) -> list[int]:
+    def only(self, units: Iterable[str]) -> np.ndarray:
+        """A mask that keeps just these units."""
+        m = np.zeros(len(self.ids), dtype=bool)
+        m[[self.pos[u] for u in units if u in self.pos]] = True
+        return m
+
+    # ---- the four retrievers ----------------------------------------------------------------
+    def _bm25_scores(self, text: str) -> np.ndarray:
         import bm25s
 
         tokens = bm25s.tokenize(_bm25_text(text), stopwords="en", return_ids=False, show_progress=False)[0]
-        scores = self.bm25.get_scores(tokens)
-        return _topk(np.where(mask, scores, -np.inf), k)
+        return self.bm25.get_scores(tokens)
 
-    def run_vectors(self, text: str, mask: np.ndarray, k: int) -> tuple[list[int], list[int]]:
+    def _vector_scores(self, text: str) -> tuple[np.ndarray, np.ndarray]:
         assert self.dense is not None and self.sparse is not None
         with MODEL_LOCK:
             enc = self.encoder().encode([text], return_dense=True, return_sparse=True, return_colbert_vecs=False)
-        dense_scores = self.dense @ enc["dense_vecs"][0].astype(np.float32)
         w = enc["lexical_weights"][0]
-        qvec = sparse.csr_matrix(
-            (list(map(float, w.values())), ([0] * len(w), list(map(int, w.keys())))),
-            shape=(1, self.sparse.shape[1]),
-        )
-        sparse_scores = np.asarray((self.sparse @ qvec.T).todense()).ravel()
         return (
-            _topk(np.where(mask, dense_scores, -np.inf), k),
-            _topk(np.where(mask, sparse_scores, -np.inf), k),
+            self.dense @ enc["dense_vecs"][0].astype(np.float32),
+            self.sparse[:, [int(t) for t in w]] @ np.array([float(x) for x in w.values()]),
         )
+
+    def run_bm25(self, text: str, mask: np.ndarray, k: int) -> list[int]:
+        return _topk(np.where(mask, self.bm25_scores(text), -np.inf), k)
+
+    def run_vectors(self, text: str, mask: np.ndarray, k: int) -> tuple[list[int], list[int]]:
+        dense, sparse_ = self.vector_scores(text)
+        return _topk(np.where(mask, dense, -np.inf), k), _topk(np.where(mask, sparse_, -np.inf), k)
 
     # ---- fusion ----------------------------------------------------------------------------
     @property
@@ -148,7 +165,7 @@ class Index:
         return RETRIEVERS if self.dense is not None else ("bm25", "cited")
 
     def units_of(self, pid: str) -> list[str]:
-        return [r[0] for r in self.con.execute("SELECT id FROM units WHERE ref_id = ? ORDER BY ord", (pid,))]
+        return [self.ids[o] for o in self.units.get(pid, [])]
 
     def cited_mask(self, q: Query) -> np.ndarray:
         """Judgment chunks that cite any provision named in the query or its counterpart."""
@@ -176,7 +193,7 @@ class Index:
         words = q.text if raw else strip_refs(q.text) or q.text
         lists: dict[str, list[int]] = {}
         if q.kind == "statute" and q.refs:  # the sections the user named, and their counterparts, first
-            named = [self.pos[u] for pid in q.refs + q.counterparts for u in self.units_of(pid)]
+            named = [o for pid in q.refs + q.counterparts for o in self.units.get(pid, [])]
             lists["named"] = [o for o in dict.fromkeys(named) if mask[o]]
         if "bm25" in use:
             lists["bm25"] = self.run_bm25(words, mask, k)

@@ -148,7 +148,7 @@ def configs(models: dict[str, str] | None = None) -> dict[str, Ranker]:
     if "base" in models:
         # dense and sparse dilute the citation graph when every list counts the same; weight 2 was
         # fixed before measuring, so it is not tuned on dev or test
-        weighted = lambda ix, q: ix.search(q, use=("bm25", "cited", "dense", "sparse"), weights={"cited": 2.0})  # noqa: E731
+        weighted: Ranker = lambda ix, q: ix.search(q, weights=LIVE_WEIGHTS)  # noqa: E731
         rows["+ fusion with the citation graph weighted x2"] = weighted
         rows["+ fine-tuned bge-reranker-base over the weighted fusion"] = reranked(weighted, models["base"])
     return rows

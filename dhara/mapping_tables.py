@@ -6,7 +6,7 @@ the forward table is the source of truth and the reverse one is a consistency ch
 
 import html
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 # Cell shapes seen in the real tables:
@@ -46,7 +46,6 @@ class Row:
     note: str = ""
     raw: tuple[str, str] = ("", "")
     order: int = 0
-    extra: dict[str, str] = field(default_factory=dict)
 
 
 def _clean(cell: str) -> str:

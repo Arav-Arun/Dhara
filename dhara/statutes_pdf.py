@@ -92,8 +92,9 @@ def parse(path: Path, act: str) -> list[Section]:
     so while skipping we only resume at a plain-numbered section or one listed in the
     Act's own arrangement of sections.
     """
-    lines = _lines(pymupdf.open(path))
-    known = set(toc_numbers(path))
+    doc = pymupdf.open(path)
+    lines = _lines(doc)
+    known = set(toc_numbers(doc))
     skipping = False
     sections: list[Section] = []
     chapter_no = chapter_title = subheading = ""
@@ -164,14 +165,14 @@ def parse(path: Path, act: str) -> list[Section]:
             flush()
             after = m.group(2).strip()
             parts = HEAD_SEP.split(after, maxsplit=1)
-            heading, _, rest = parts[0], len(parts) > 1, parts[1] if len(parts) > 1 else ""
+            heading, rest = parts[0], parts[1] if len(parts) > 1 else ""
             cur = {
                 "number": m.group(1).replace("-", ""),
                 "heading": heading.strip().rstrip(".").replace("[", "").replace("]", ""),
                 "chapter_no": chapter_no,
                 "chapter_title": chapter_title,
                 "subheading": subheading,
-                "heading_open": not _,  # heading continues on the next line until "—"
+                "heading_open": len(parts) == 1,  # heading continues on the next line until "—"
                 "page": ln.page,
             }
             paras = [rest] if rest else []
@@ -204,9 +205,8 @@ def _dedupe(sections: list[Section]) -> list[Section]:
     return out
 
 
-def toc_numbers(path: Path) -> list[str]:
+def toc_numbers(doc: pymupdf.Document) -> list[str]:
     """Section numbers listed in the PDF's "Arrangement of Sections" (used as a completeness check)."""
-    doc = pymupdf.open(path)
     nums: list[str] = []
     for i in range(len(doc)):
         page = doc[i]

@@ -1,12 +1,11 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
-import { href, label, type Provision } from "@/lib/api";
+import { href, isOld, label, type Provision } from "@/lib/api";
 import { cached } from "@/lib/data";
 import { Ref, Source, Status, relation, titleCase } from "@/components/ui";
 
 const ACTS = ["bns", "bnss", "bsa", "ipc", "crpc", "iea"];
-const OLD = ["IPC", "CRPC", "IEA"];
 
 export async function generateMetadata(props: PageProps<"/[act]/[number]">)
 {
@@ -37,7 +36,7 @@ async function ProvisionView({ params }: { params: Promise<{ act: string; number
     {
         notFound();
     }
-    const old = OLD.includes(p.act);
+    const old = isOld(p.id);
 
     return (
         <div className="grid gap-12 lg:grid-cols-[minmax(0,1fr)_300px]">
@@ -88,7 +87,7 @@ async function ProvisionView({ params }: { params: Promise<{ act: string; number
             </article>
 
             <aside className="space-y-10 text-sm lg:border-l lg:border-rule lg:pl-8">
-                <section>
+                <section id="changes" className="scroll-mt-24">
                     <h2 className="font-serif text-base font-semibold">{old ? "Replaced by" : "Earlier law"}</h2>
                     {p.counterparts.length === 0 && <p className="mt-2 text-graphite">Not in the official correspondence table.</p>}
                     <ul className="mt-3 space-y-4">

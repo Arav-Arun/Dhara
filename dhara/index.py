@@ -11,7 +11,6 @@ no ANN index is needed. Encoding is resumable: shards of 4,096 units are saved
 as they finish, which matters on a fanless laptop that throttles.
 """
 
-import json
 import re
 import sqlite3
 from pathlib import Path
@@ -146,9 +145,7 @@ def assemble() -> dict[str, int]:
         blocks.append(sparse.csr_matrix((z["vals"].astype(np.float32), (z["rows"], z["cols"])), shape=(n, 250_002)))
     np.save(index_dir() / "dense.npy", np.concatenate(dense))
     sparse.save_npz(index_dir() / "sparse.npz", sparse.vstack(blocks).tocsr())
-    meta = {"units": int(sum(d.shape[0] for d in dense)), "shards": len(files)}
-    (index_dir() / "meta.json").write_text(json.dumps(meta))
-    return meta
+    return {"units": sum(d.shape[0] for d in dense), "shards": len(files)}
 
 
 def embed_model() -> str:
